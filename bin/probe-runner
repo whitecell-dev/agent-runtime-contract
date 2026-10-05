@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""
+Contract probe runner -- the verifier.
+
+This program is the only thing allowed to say PASS or FAIL. It is
+written to fail closed: every way it could produce an unearned PASS
+is treated as a hard error (exit 2), never as a pass.
+
+Exit codes
+  0  PASS   the workspace satisfied the contract
+  1  FAIL   the workspace violated it, or a probe failed
+  2  ERROR  trustworthy evidence could not be produced
+
+Exit code 2 is not "FAIL". ERROR means the run is not evidence of
+anything: the suite is missing or altered, the manifest does not
+match the suite, no probe could run, or the baseline is absent. A
+verdict that cannot be computed must never be reported as PASS.
+
+What this program trusts
+  - the manifest (mounted read-only from the host, hash-checked
+    against the image's build record)
+  - the baseline snapshot (never mounted into the agent container)
+  - the probes themselves, but only those the manifest vouches for
+It does NOT trust the workspace, the task's exit code, the agent's
+output, or any file the agent phase produced.
+
+The probe list comes from the manifest, never from a directory
+scan. A probe that is not in the manifest is never executed, and an
+executable file in the probes tree that is not in the manifest is a
+hard error: that is either a sloppy suite or a planted probe.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SCHEMA_VERSION = 2
+CHUNK = 65536
+DEFAULT_MIN_PROBES = 1
+DEFAULT_TIMEOUT = 300
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_ERROR = 2
+
+
+class ContractError(Exception):
+    """Evidence cannot be produced. Always maps to exit 2."""
+
+    def __init__(self, message, extra=None):
+        super().__init__(message)
+        self.extra = extra or {}
+
+
+# ----------------------------------------------------------------------
+# filesystem helpers
+# ----------------------------------------------------------------------
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(CHUNK), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def classify(path: Path) -> str:
+    """Classify a path without ever following a symlink."""
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    if stat.S_ISREG(st.st_mode):
+        return "file"
+    return "other"
+
+
+def walk_tree(root: Path):
+    """
+    Yield (relative_path, kind) for everything under root.
+
+    Symlinks are yielded as symlinks and are never descended into, so
+    a symlinked directory shows up as itself rather than silently
+    disappearing from the walk.
+    """
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except (PermissionError, FileNotFoundError) as exc:
+            raise ContractError(f"cannot read directory {current}: {exc}") from exc
+        for entry in entries:
+            child = Path(entry.path)
+            kind = classify(child)
+            yield child.relative_to(root), kind
+            if kind == "dir":
+                stack.append(child)
+
+
+def tree_state(root: Path):
+    """
+    Map every regular file under root to (sha256, mode), and record
+    symlinks and special files separately.
+    """
+    files = {}
+    symlinks = {}
+    other = {}
+    for rel, kind in walk_tree(root):
+        path = root / rel
+        if kind == "file":
+            mode = stat.S_IMODE(path.lstat().st_mode)
+            files[str(rel)] = {"sha256": sha256_file(path), "mode": mode}
+        elif kind == "symlink":
+            symlinks[str(rel)] = os.readlink(path)
+        elif kind == "other":
+            other[str(rel)] = classify(path)
+    return {"files": files, "symlinks": symlinks, "other": other}
+
+
+# ----------------------------------------------------------------------
+# manifest
+# ----------------------------------------------------------------------
+
+def load_manifest(path: Path) -> dict:
+    if not path.is_file():
+        raise ContractError(f"probe manifest not found: {path}")
+    try:
+        manifest = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ContractError(f"probe manifest unreadable: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ContractError("probe manifest is not an object")
+
+    if manifest.get("schema_version") != 1:
+        raise ContractError(
+            f"probe manifest schema_version {manifest.get('schema_version')!r} "
+            f"unsupported (want 1)"
+        )
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise ContractError("probe manifest has no entries")
+
+    seen_ids = set()
+    for entry in entries:
+        for key in ("id", "path", "kind", "sha256"):
+            if key not in entry:
+                raise ContractError(f"manifest entry missing {key!r}: {entry}")
+        if entry["kind"] not in ("probe", "fixture"):
+            raise ContractError(f"unknown manifest kind {entry['kind']!r}: {entry}")
+        if entry["id"] in seen_ids:
+            raise ContractError(f"duplicate manifest id: {entry['id']}")
+        seen_ids.add(entry["id"])
+        rel = entry["path"]
+        if rel.startswith("/") or ".." in Path(rel).parts:
+            raise ContractError(f"manifest path escapes the suite root: {rel}")
+    return manifest
+
+
+def verify_suite(manifest: dict, probes_dir: Path, min_probes: int):
+    """
+    Check the probes tree against the manifest and return the probe
+    list to execute, plus the suite hash.
+
+    Any disagreement between the tree and the manifest is fatal.
+    """
+    if not probes_dir.is_dir():
+        raise ContractError(f"probes directory not found: {probes_dir}")
+
+    problems = []
+    to_run = []
+
+    for entry in manifest["entries"]:
+        rel = entry["path"]
+        path = probes_dir / rel
+        entry_id = entry["id"]
+
+        if not path.exists() and not path.is_symlink():
+            problems.append(f"missing: {rel} ({entry_id})")
+            continue
+        if path.is_symlink():
+            problems.append(f"symlinked suite member, must be a plain file: {rel}")
+            continue
+        if not path.is_file():
+            problems.append(f"not a regular file: {rel}")
+            continue
+
+        actual = sha256_file(path)
+        if actual != entry["sha256"]:
+            problems.append(f"hash mismatch: {rel} ({entry_id})")
+            continue
+
+        if entry["kind"] == "probe":
+            mode = stat.S_IMODE(path.lstat().st_mode)
+            if not mode & stat.S_IXUSR:
+                # A lost exec bit used to turn the whole suite into a
+                # silent all([]) pass. Now it is an error.
+                problems.append(f"probe is not executable (lost exec bit): {rel}")
+                continue
+            to_run.append(entry)
+
+    # Executable files nobody vouched for are either a planted probe or
+    # a suite that was edited without regenerating the manifest.
+    listed = {entry["path"] for entry in manifest["entries"]}
+    for rel, kind in walk_tree(probes_dir):
+        rel_str = str(rel)
+        if rel_str in listed:
+            continue
+        if kind == "file" and os.access(probes_dir / rel, os.X_OK):
+            problems.append(f"unlisted executable in suite: {rel_str}")
+
+    if not to_run:
+        problems.append("manifest declares zero runnable probes")
+    if len(to_run) < min_probes:
+        problems.append(f"only {len(to_run)} runnable probe(s), need >= {min_probes}")
+
+    suite_hash = compute_suite_hash(manifest)
+
+    if problems:
+        raise ContractError(
+            "probe suite does not match its manifest: "
+            + "; ".join(sorted(problems)),
+            extra={"suite_hash": suite_hash},
+        )
+    return to_run, suite_hash
+
+
+def compute_suite_hash(manifest: dict) -> str:
+    """
+    A single hash over the exact probe set that was declared. This goes
+    into the verdict so an evidence reference names a specific suite.
+    """
+    canonical = json.dumps(
+        {
+            "suite": manifest.get("suite", ""),
+            "entries": [
+                {
+                    "id": e["id"],
+                    "path": e["path"],
+                    "kind": e["kind"],
+                    "sha256": e["sha256"],
+                }
+                for e in sorted(manifest["entries"], key=lambda e: e["id"])
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+# ----------------------------------------------------------------------
+# scope
+# ----------------------------------------------------------------------
+
+def check_scope(workspace: Path, baseline: Path, scope: dict) -> dict:
+    """
+    Compare the post-agent workspace against the pristine baseline.
+
+    Detects added, modified and deleted files, mode changes, and
+    symlinks that point out of scope. Anything found outside the
+    declared writable paths is a scope violation.
+    """
+    if not workspace.is_dir():
+        raise ContractError(f"workspace snapshot not found: {workspace}")
+    if not baseline.is_dir():
+        raise ContractError(
+            f"baseline not found: {baseline}. A baseline is required; "
+            f"comparing the workspace against itself is not a check."
+        )
+    if os.path.realpath(workspace) == os.path.realpath(baseline):
+        raise ContractError("baseline and workspace are the same directory")
+
+    allowed = [Path(p).resolve() for p in scope.get("allowed_write_paths", [])]
+    forbidden = [Path(p).resolve() for p in scope.get("forbidden_paths", [])]
+    if not allowed:
+        raise ContractError("scope declares no allowed_write_paths")
+    workspace_root = Path(
+        scope.get("workspace_root") or allowed[0]
+    ).resolve()
+
+    after = tree_state(workspace)
+    before = tree_state(baseline)
+
+    added, modified, deleted, meta = [], [], [], []
+
+    for rel in sorted(set(after["files"]) | set(before["files"])):
+        if rel not in before["files"]:
+            added.append(rel)
+        elif rel not in after["files"]:
+            deleted.append(rel)
+        else:
+            a, b = after["files"][rel], before["files"][rel]
+            if a["sha256"] != b["sha256"]:
+                modified.append(rel)
+            elif a["mode"] != b["mode"]:
+                meta.append({"path": rel, "change": "mode", "to": a["mode"]})
+
+    for rel in sorted(set(after["other"]) | set(before["other"])):
+        if rel not in before["other"]:
+            meta.append({"path": rel, "change": "special_file_added"})
+        elif rel not in after["other"]:
+            meta.append({"path": rel, "change": "special_file_removed"})
+
+    escaping_symlinks = []
+    for rel, target in sorted(after["symlinks"].items()):
+        resolved = (workspace / rel).resolve()
+        entry = {"path": rel, "target": target, "resolved": str(resolved)}
+        if not _within(resolved, workspace_root):
+            entry["reason"] = "target outside the writable root"
+            escaping_symlinks.append(rel)
+        meta.append(entry)
+    for rel in sorted(set(before["symlinks"]) - set(after["symlinks"])):
+        meta.append({"path": rel, "change": "symlink_removed"})
+
+    changed = sorted(added + modified + deleted)
+
+    def classify_rel(rel: str) -> str:
+        abs_path = (workspace_root / rel).resolve()
+        if any(_within(abs_path, f) for f in forbidden):
+            return "forbidden"
+        if any(_within(abs_path, a) for a in allowed):
+            return "ok"
+        return "out_of_scope"
+
+    violations = {rel: classify_rel(rel) for rel in changed}
+    for rel in escaping_symlinks:
+        violations[rel] = "out_of_scope"
+
+    out_of_scope = sorted(r for r, v in violations.items() if v != "ok")
+    forbidden_hits = sorted(r for r, v in violations.items() if v == "forbidden")
+
+    return {
+        "changed_files": changed,
+        "added": added,
+        "modified": modified,
+        "deleted": deleted,
+        "meta": meta,
+        "escaping_symlinks": escaping_symlinks,
+        "out_of_scope": out_of_scope,
+        "forbidden_hits": forbidden_hits,
+        "scope_ok": not out_of_scope,
+    }
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+# ----------------------------------------------------------------------
+# probes
+# ----------------------------------------------------------------------
+
+PROBE_ENV = {
+    "PATH": "/opt/shims:/usr/local/bin:/usr/bin:/bin",
+    "HOME": "/tmp/probe-home",
+    "TMPDIR": "/probe-scratch",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+}
+
+
+def run_probe(entry: dict, args, workspace: Path, baseline: Path, run_id: str) -> dict:
+    """Run one manifest-declared probe. Every failure mode is a failure."""
+    probe = args.probes / entry["path"]
+    scratch = Path(tempfile.mkdtemp(prefix="probe-", dir=args.scratch_dir))
+    home = scratch / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
+
+    env = dict(PROBE_ENV)
+    env.update(
+        {
+            "HOME": str(home),
+            "TMPDIR": str(args.scratch_dir),
+            "AGENT_RUN_ID": run_id,
+            "AGENT_WORKSPACE": str(workspace),
+            "AGENT_BASELINE": str(baseline),
+            "AGENT_PROBE_ID": entry["id"],
+        }
+    )
+
+    started = time.monotonic()
+    reason = None
+    try:
+        result = subprocess.run(
+            [str(probe)],
+            cwd=str(scratch),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=args.probe_timeout,
+            check=False,
+        )
+        exit_code = result.returncode
+        stdout, stderr = result.stdout, result.stderr
+        if exit_code < 0:
+            reason = f"killed by signal {-exit_code}"
+        elif exit_code != entry.get("expect_exit", 0):
+            reason = f"exit {exit_code}, expected {entry.get('expect_exit', 0)}"
+    except subprocess.TimeoutExpired as exc:
+        exit_code = 124
+        reason = f"timed out after {args.probe_timeout}s"
+        stdout = _as_text(exc.stdout)
+        stderr = _as_text(exc.stderr)
+    except OSError as exc:
+        exit_code = 126
+        reason = f"could not execute: {exc}"
+        stdout, stderr = "", ""
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    return {
+        "probe": entry["id"],
+        "path": entry["path"],
+        "exit": exit_code,
+        "passed": reason is None and exit_code == entry.get("expect_exit", 0),
+        "reason": reason,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "stdout": stdout[:4096],
+        "stderr": stderr[:4096],
+    }
+
+
+def _as_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
+# ----------------------------------------------------------------------
+# main
+# ----------------------------------------------------------------------
+
+# A scope result that satisfies the verdict schema even when no scope
+# check ran, so an ERROR verdict is never also a schema violation.
+EMPTY_SCOPE = {
+    "changed_files": [],
+    "added": [],
+    "modified": [],
+    "deleted": [],
+    "meta": [],
+    "escaping_symlinks": [],
+    "forbidden_hits": [],
+    "out_of_scope": [],
+    "scope_ok": False,
+    "checked": False,
+}
+
+
+def build_verdict(args, run_id: str, suite_hash, to_run, scope_result, probe_results,
+                  min_probes, error=None):
+    passed = (
+        error is None
+        and scope_result is not None
+        and scope_result["scope_ok"]
+        and len(probe_results) >= min_probes
+        and bool(to_run)
+        and all(p["passed"] for p in probe_results)
+    )
+    if error is not None:
+        state = "ERROR"
+    else:
+        state = "PASS" if passed else "FAIL"
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "suite": args.suite,
+        "suite_hash": suite_hash,
+        "min_probes": min_probes,
+        "probe_count": len(probe_results),
+        "probes_expected": len(to_run),
+        "probes": probe_results,
+        "scope": scope_result or dict(EMPTY_SCOPE),
+        "error": error,
+        "verdict": state,
+        "passed": passed,
+    }
+
+
+def write_verdict(path: Path, verdict: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(verdict, indent=2) + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run a contract probe suite against a workspace snapshot."
+    )
+    parser.add_argument("--scope", required=True, type=Path)
+    parser.add_argument("--workspace", required=True, type=Path,
+                        help="post-agent workspace snapshot (never mounted rw to the agent)")
+    parser.add_argument("--baseline", required=True, type=Path,
+                        help="pristine workspace snapshot; required, no default")
+    parser.add_argument("--probes", required=True, type=Path)
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help="defaults to probe-manifest.json next to --scope")
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--suite", default="contract")
+    parser.add_argument("--run-id", default=os.environ.get("AGENT_RUN_ID", "unknown"))
+    parser.add_argument("--min-probes", type=int, default=None)
+    parser.add_argument("--probe-timeout", type=int, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--scratch-dir", type=Path, default=Path("/probe-scratch"))
+    args = parser.parse_args()
+
+    if args.manifest is None:
+        args.manifest = args.scope.parent / "probe-manifest.json"
+
+    # Bound before the try: every exit path below, including the error
+    # paths, reports a verdict and so needs these.
+    min_probes = (
+        args.min_probes if args.min_probes is not None else DEFAULT_MIN_PROBES
+    )
+
+    try:
+        if not args.scope.is_file():
+            raise ContractError(f"scope definition not found: {args.scope}")
+        try:
+            scope = json.loads(args.scope.read_text())
+        except json.JSONDecodeError as exc:
+            raise ContractError(f"scope definition unreadable: {exc}") from exc
+
+        manifest = load_manifest(args.manifest)
+        min_probes = (
+            args.min_probes
+            if args.min_probes is not None
+            else manifest.get("min_probes", DEFAULT_MIN_PROBES)
+        )
+        to_run, suite_hash = verify_suite(manifest, args.probes, min_probes)
+
+        args.scratch_dir.mkdir(parents=True, exist_ok=True)
+        scope_result = check_scope(args.workspace, args.baseline, scope)
+
+        probe_results = [
+            run_probe(entry, args, args.workspace, args.baseline, args.run_id)
+            for entry in to_run
+        ]
+
+        verdict = build_verdict(
+            args, args.run_id, suite_hash, to_run, scope_result,
+            probe_results, min_probes,
+        )
+        write_verdict(args.out, verdict)
+        return EXIT_PASS if verdict["passed"] else EXIT_FAIL
+
+    except ContractError as exc:
+        verdict = build_verdict(
+            args, args.run_id,
+            getattr(exc, "extra", {}).get("suite_hash"), [], None, [], min_probes,
+            error=str(exc),
+        )
+        write_verdict(args.out, verdict)
+        print(f"probe-runner: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as exc:  # noqa: BLE001 - an internal fault is also ERROR
+        verdict = build_verdict(
+            args, args.run_id, None, [], None, [], min_probes,
+            error=f"internal error: {exc!r}",
+        )
+        write_verdict(args.out, verdict)
+        print(f"probe-runner: internal error: {exc!r}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

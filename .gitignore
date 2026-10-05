@@ -1,0 +1,7 @@
+# Run evidence: snapshots, baselines, verdicts, logs. Regenerable.
+runs/
+
+# __pycache__ cannot appear inside the contract images (PYTHONDONTWRITEBYTECODE),
+# but can in a local checkout.
+__pycache__/
+*.pyc

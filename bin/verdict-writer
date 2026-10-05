@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""
+Compose the final mechanical verdict for a run.
+
+This program does not decide anything. It re-derives the verdict from
+the probe runner's own output and refuses to pass anything it cannot
+independently confirm:
+
+  - the probe verdict must be for THIS run id (no stale evidence)
+  - the probe verdict must be from a compatible verifier version
+  - at least --min-probes probes must have run, and every one of them
+    must be present, uniquely identified, and passing
+  - the scope check must have been performed and must have passed
+  - the composed verdict must satisfy the schema it was handed
+Any disagreement yields ERROR (exit 2). ERROR is never PASS and is
+kept distinct from FAIL (exit 1), because "we could not check" and
+"the contract was violated" are different claims.
+
+Exit codes
+  0  PASS
+  1  FAIL
+  2  ERROR
+"""
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+SUPPORTED_PROBE_VERDICT_SCHEMA = 2
+
+TYPE_MAP = {
+    "object": dict,
+    "array": list,
+    "string": str,
+    "boolean": bool,
+    "integer": int,
+    "number": (int, float),
+    "null": type(None),
+}
+
+
+class EvidenceError(Exception):
+    """The verdict cannot be composed from this evidence."""
+
+
+# ----------------------------------------------------------------------
+# minimal schema check
+# ----------------------------------------------------------------------
+
+def _matches_type(instance, expected: str) -> bool:
+    """JSON has no bool/int split; the schema means them separately."""
+    if expected == "integer":
+        return isinstance(instance, int) and not isinstance(instance, bool)
+    if expected == "number":
+        return isinstance(instance, (int, float)) and not isinstance(instance, bool)
+    if expected == "boolean":
+        return isinstance(instance, bool)
+    python_type = TYPE_MAP.get(expected)
+    return python_type is not None and isinstance(instance, python_type)
+
+
+def validate(instance, schema: dict, path: str = "$") -> list:
+    """
+    Check required keys and declared types.
+
+    This is a deliberate subset of JSON Schema -- required, type,
+    properties, items -- because the verdict schema is ours and a
+    full validator is not available offline. It is not a general
+    draft-07 implementation and does not claim to be.
+    """
+    problems = []
+    expected = schema.get("type")
+    if isinstance(expected, list):
+        if not any(_matches_type(instance, t) for t in expected):
+            problems.append(
+                f"{path}: expected one of {expected}, got {type(instance).__name__}"
+            )
+    elif expected and expected in TYPE_MAP:
+        if not _matches_type(instance, expected):
+            problems.append(f"{path}: expected {expected}, got {type(instance).__name__}")
+
+    if isinstance(instance, dict):
+        for key in schema.get("required", []):
+            if key not in instance:
+                problems.append(f"{path}: missing required key {key!r}")
+        for key, subschema in schema.get("properties", {}).items():
+            if key in instance and isinstance(subschema, dict):
+                problems.extend(validate(instance[key], subschema, f"{path}.{key}"))
+
+    if isinstance(instance, list) and isinstance(schema.get("items"), dict):
+        for index, item in enumerate(instance):
+            problems.extend(validate(item, schema["items"], f"{path}[{index}]"))
+
+    return problems
+
+
+# ----------------------------------------------------------------------
+
+def derive(probe_verdict: dict, run_id: str, min_probes: int) -> tuple:
+    """
+    Re-derive PASS/FAIL from the probe verdict. Returns (state, reason).
+    """
+    if probe_verdict.get("run_id") != run_id:
+        return "ERROR", (
+            f"probe verdict is for run {probe_verdict.get('run_id')!r}, "
+            f"expected {run_id!r}"
+        )
+
+    version = probe_verdict.get("schema_version")
+    if version != SUPPORTED_PROBE_VERDICT_SCHEMA:
+        return "ERROR", (
+            f"probe verdict schema_version {version!r} is not supported "
+            f"(want {SUPPORTED_PROBE_VERDICT_SCHEMA})"
+        )
+
+    if probe_verdict.get("error"):
+        return "ERROR", f"probe runner reported: {probe_verdict['error']}"
+
+    probes = probe_verdict.get("probes")
+    if not isinstance(probes, list):
+        return "ERROR", "probe verdict has no probe list"
+
+    declared = probe_verdict.get("probes_expected")
+    if not isinstance(declared, int) or declared < 1:
+        return "ERROR", f"probe verdict declares {declared!r} expected probes"
+
+    if len(probes) < min_probes:
+        return "FAIL", (
+            f"only {len(probes)} probe(s) ran, need at least {min_probes}"
+        )
+    if len(probes) != declared:
+        return "ERROR", (
+            f"probe verdict is inconsistent: {len(probes)} results for "
+            f"{declared} declared probes"
+        )
+
+    ids = [p.get("probe") for p in probes]
+    if len(set(ids)) != len(ids):
+        return "ERROR", "probe verdict contains duplicate probe ids"
+
+    failed = [p for p in probes if not p.get("passed")]
+    if failed:
+        def label(probe: dict) -> str:
+            why = probe.get("reason") or "exit {}".format(probe.get("exit"))
+            return "{} ({})".format(probe.get("probe"), why)
+
+        detail = ", ".join(label(p) for p in failed[:10])
+        return "FAIL", f"{len(failed)} probe(s) failed: {detail}"
+
+    scope = probe_verdict.get("scope")
+    if not isinstance(scope, dict) or "scope_ok" not in scope:
+        return "ERROR", "probe verdict carries no scope check result"
+    if not scope.get("scope_ok"):
+        return "FAIL", (
+            "out-of-scope changes: "
+            + ", ".join(scope.get("out_of_scope", []) or ["unreported"])
+        )
+
+    if not probe_verdict.get("suite_hash"):
+        return "ERROR", "probe verdict carries no suite hash"
+
+    return "PASS", f"{len(probes)} probe(s) passed, scope clean"
+
+
+def _host_path(run_dir: str, relative: str) -> str:
+    """Join a run-dir-relative path, unless the run dir is unknown."""
+    if not run_dir or run_dir == "unknown":
+        return "unknown"
+    return os.path.join(run_dir, relative)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument(
+        "--task-exit", required=True,
+        help="the agent phase's exit code; -1 (or anything unparseable) "
+             "means it was not observed",
+    )
+    parser.add_argument("--probe-exit", required=True, type=int)
+    parser.add_argument("--probe-verdict", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--schema", required=True, type=Path)
+    parser.add_argument(
+        "--min-probes", type=int, default=None,
+        help="defaults to the count the probe runner recorded",
+    )
+    parser.add_argument("--image-digest", default="unknown")
+    parser.add_argument("--image-id", default="unknown")
+    parser.add_argument("--tool-commit", default="unknown")
+    parser.add_argument("--verifier-sha256", default="unknown")
+    parser.add_argument("--run-dir", default="unknown")
+    args = parser.parse_args()
+
+    reasons = []
+    reason = None
+
+    try:
+        task_exit = int(args.task_exit)
+    except (TypeError, ValueError):
+        task_exit = -1
+
+    # The runner's own minimum is authoritative unless the caller
+    # overrides it, so there is one number for "how many probes must
+    # have run" rather than two that can disagree.
+    effective_min = args.min_probes
+    if effective_min is None:
+        effective_min = 1
+
+    if not args.probe_verdict.is_file():
+        state, reason = "ERROR", f"probe verdict file missing: {args.probe_verdict}"
+        probe_verdict = {}
+    else:
+        try:
+            probe_verdict = json.loads(args.probe_verdict.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            probe_verdict = {}
+            state, reason = "ERROR", f"probe verdict unreadable: {exc}"
+        else:
+            if args.min_probes is None:
+                recorded = probe_verdict.get("min_probes", 1)
+                if isinstance(recorded, bool) or not isinstance(recorded, int) or recorded < 1:
+                    state, reason = "ERROR", (
+                        f"probe verdict declares min_probes={recorded!r}"
+                    )
+                else:
+                    effective_min = recorded
+            if reason is None:
+                state, reason = derive(probe_verdict, args.run_id, effective_min)
+
+    # The runner's own exit code must agree with the state we derived.
+    # Two independent signals that disagree mean the evidence is not
+    # trustworthy, whatever either one says on its own.
+    if state == "PASS" and args.probe_exit != 0:
+        state, reason = "ERROR", (
+            f"probe runner exited {args.probe_exit} but its results look passing"
+        )
+    if state == "FAIL" and args.probe_exit == 0:
+        state, reason = "ERROR", (
+            f"probe runner exited 0 but its results contain failures"
+        )
+
+    verdict = {
+        "schema_version": 2,
+        "run_id": args.run_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "verdict": state,
+        "passed": state == "PASS",
+        "reason": reason,
+        "task_exit": task_exit,
+        "probe_exit": args.probe_exit,
+        "min_probes": effective_min,
+        "suite_hash": probe_verdict.get("suite_hash"),
+        "probe_count": len(probe_verdict.get("probes") or []),
+        "probes": probe_verdict.get("probes", []),
+        "scope": probe_verdict.get("scope", {}),
+        "evidence": {
+            # Host paths, so an evidence reference is something a person can
+            # open. run.sh owns this layout: <run-dir>/{baseline,workspace,
+            # out,logs}. The container paths are recorded next to them.
+            "run_dir": args.run_dir,
+            "probe_verdict": _host_path(args.run_dir, "out/probe-verdict.json"),
+            "agent_log": _host_path(args.run_dir, "logs/agent.log"),
+            "probe_log": _host_path(args.run_dir, "logs/probe.log"),
+            "snapshot": _host_path(args.run_dir, "workspace"),
+            "baseline": _host_path(args.run_dir, "baseline"),
+            "verifier_container_paths": {
+                "probe_verdict": str(args.probe_verdict),
+                "verdict": str(args.out),
+            },
+            "image_digest": args.image_digest,
+            "image_id": args.image_id,
+            "tool_commit": args.tool_commit,
+            "verifier_sha256": args.verifier_sha256,
+        },
+    }
+
+    if args.schema.is_file():
+        try:
+            schema = json.loads(args.schema.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            reasons.append(f"schema unreadable: {exc}")
+        else:
+            problems = validate(verdict, schema)
+            if problems:
+                reasons.extend(problems)
+                state = "ERROR"
+                verdict["verdict"] = "ERROR"
+                verdict["passed"] = False
+                verdict["reason"] = (
+                    f"{reason}; verdict failed schema validation: {problems[0]}"
+                )
+    else:
+        state = "ERROR"
+        verdict["verdict"] = "ERROR"
+        verdict["passed"] = False
+        verdict["reason"] = f"{reason}; schema not found: {args.schema}"
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(verdict, indent=2) + "\n")
+
+    print(f"verdict-writer: {verdict['verdict']}: {verdict['reason']}", file=sys.stderr)
+    return {"PASS": 0, "FAIL": 1, "ERROR": 2}[verdict["verdict"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

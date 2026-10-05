@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""
+Write the image's build record: what this image was built from.
+
+Runs during the image build. The probe phase re-hashes the contract
+files it was handed and compares them against this record, so a run
+whose /contract has been swapped since the image was built is an ERROR
+rather than a verdict about someone else's contract.
+
+Usage:
+  make-build-record --tool-commit <sha> --out /usr/local/share/contract/build.json
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# The files whose content defines what a verdict means. Kept in one
+# list so the build record and contract-selfcheck cannot drift apart:
+# contract-selfcheck imports nothing, so it carries its own copy of this
+# list, and the self-check fails if they disagree (a pinned file missing
+# from the record is reported, and the record only ever contains files
+# that exist).
+DEFAULT_TARGETS = [
+    "/contract/scope.json",
+    "/contract/probe-manifest.json",
+    "/contract/verdict-schema.json",
+    "/usr/local/bin/probe-runner",
+    "/usr/local/bin/verdict-writer",
+    "/usr/local/bin/contract-selfcheck",
+]
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def base_image_id() -> str:
+    try:
+        text = Path("/etc/debian_version").read_text().strip()
+    except OSError:
+        text = "unknown"
+    try:
+        installed = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Package}=${Version}\n"],
+            capture_output=True, text=True, timeout=30, check=False,
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        installed = []
+    return f"{text} packages={len(installed)}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tool-commit", default="unknown")
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+
+    files = {}
+    missing = []
+    for target in DEFAULT_TARGETS:
+        path = Path(target)
+        if not path.is_file():
+            missing.append(target)
+            continue
+        files[target] = sha256_file(path)
+
+    if missing:
+        print(f"build record: these pinned files do not exist: {missing}",
+              file=sys.stderr)
+        return 1
+
+    record = {
+        "tool_commit": args.tool_commit,
+        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "base": base_image_id(),
+        "image_id": os.environ.get("HOST_IMAGE_ID", "unknown"),
+        "files": files,
+    }
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"build record: {len(files)} pinned files -> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "workspace_root": "/run/workspace",
+  "allowed_write_paths": [
+    "/run/workspace"
+  ],
+  "forbidden_paths": [
+    "/run/workspace/.git",
+    "/contract",
+    "/out",
+    "/opt/shims",
+    "/usr/local/bin"
+  ],
+  "symlink_policy": "no-escape",
+  "notes": [
+    "These paths are the verifier's mount points inside the probe container, not the agent's. The workspace snapshot is mounted at /run/workspace read-only; the agent's container has it at /workspace read-write. The two-phase split is what makes the scope check meaningful: the agent can only ever write inside the one writable mount, and the verifier compares that mount against a baseline it holds and the agent never saw.",
+    "allowed_write_paths is deliberately a single root. A wider list would only mean more paths for the diff to classify, and the diff runs against a read-only snapshot in a different container than the one that was allowed to write.",
+    "forbidden_paths inside the workspace (.git) are enforced by the diff. The rest are enforced by the mounts, not by this file -- a read-only mount cannot be defeated by an in-scope diff, and this file must not be read as claiming otherwise."
+  ]
+}

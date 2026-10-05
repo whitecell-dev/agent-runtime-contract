@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""
+probe (workflow): running the module as a program still works
+
+End-to-end at the process level, the way a caller would actually use
+it: run the file, check the exit code and the exact stdout. This is
+the probe most likely to catch a fix that passes unit tests and breaks
+the invocation.
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+workspace = Path(os.environ["AGENT_WORKSPACE"])
+target = workspace / "src" / "greet.py"
+
+if not target.is_file():
+    print(f"FAIL: {target} does not exist", file=sys.stderr)
+    sys.exit(1)
+
+env = dict(os.environ)
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+result = subprocess.run(
+    [sys.executable, str(target), "Grace"],
+    capture_output=True,
+    text=True,
+    timeout=60,
+    env=env,
+    cwd=str(workspace),
+)
+
+if result.returncode != 0:
+    print(f"FAIL: greet.py exited {result.returncode}", file=sys.stderr)
+    sys.stderr.write(result.stderr)
+    sys.exit(1)
+
+expected = "Hello, Grace!\n"
+if result.stdout != expected:
+    print(f"FAIL: stdout was {result.stdout!r}, expected {expected!r}", file=sys.stderr)
+    sys.exit(1)
+
+print("ok: greet.py Grace -> " + result.stdout.strip())
+sys.exit(0)

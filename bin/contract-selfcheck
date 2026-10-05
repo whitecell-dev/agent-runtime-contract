@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""
+Container contract self-check.
+
+Called by the entrypoint at the start of each phase. Every check that
+fails is fatal (exit 2). The point is to catch an operator who forgot
+a flag -- an inherited compose file, a hand-typed `docker run`, a
+CI template that dropped --cap-drop -- before a run is trusted.
+
+This is not a defence against an adversarial agent. An agent that
+wants to pass a check can pass it; the checks only certify the
+*environment*, never the work.
+
+  agent phase   the probe suite and its manifest are not present at all,
+                /out does not exist, /workspace is writable
+  probe phase   probes, baseline and snapshot are all read-only, /out is
+                writable, and the contract files still hash to what this
+                image was built with
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+BUILD_RECORD = Path("/usr/local/share/contract/build.json")
+
+# Files whose content is pinned at image build time. If the mounted
+# contract no longer matches, the image and the contract have drifted
+# apart and nothing about this run is attributable.
+PINNED = [
+    "/contract/scope.json",
+    "/contract/probe-manifest.json",
+    "/contract/verdict-schema.json",
+    "/usr/local/bin/probe-runner",
+    "/usr/local/bin/verdict-writer",
+]
+
+
+class Check:
+    def __init__(self):
+        self.results = []
+
+    def add(self, name, ok, detail="", fatal=True, warn_only=False):
+        self.results.append(
+            {
+                "check": name,
+                "ok": bool(ok),
+                "fatal": bool(fatal and not warn_only),
+                "detail": detail,
+            }
+        )
+        return ok
+
+    @property
+    def failures(self):
+        return [r for r in self.results if not r["ok"] and r["fatal"]]
+
+    def report(self, stream=sys.stderr):
+        for r in self.results:
+            if r["ok"]:
+                mark = "ok  "
+            elif r["fatal"]:
+                mark = "FAIL"
+            else:
+                mark = "warn"
+            line = f"[selfcheck] {mark} {r['check']}"
+            if r["detail"]:
+                line += f" -- {r['detail']}"
+            print(line, file=stream)
+
+
+def proc_status() -> dict:
+    values = {}
+    try:
+        text = Path("/proc/self/status").read_text()
+    except OSError:
+        return values
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        values[key.strip()] = value.strip()
+    return values
+
+
+def is_writable_dir(path: Path) -> bool:
+    """True if this process can actually create a file in path."""
+    if not path.is_dir():
+        return False
+    probe = path / f".selfcheck-{os.getpid()}"
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError:
+        return False
+    os.close(fd)
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+    return True
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ----------------------------------------------------------------------
+
+def check_environment(c: Check) -> None:
+    status = proc_status()
+
+    uid = os.getuid()
+    c.add("non-root user", uid != 0, f"uid={uid} gid={os.getgid()}")
+
+    cap_eff = status.get("CapEff", "")
+    caps_dropped = cap_eff in ("0000000000000000", "0")
+    c.add("capabilities dropped", caps_dropped, f"CapEff={cap_eff or 'unreadable'}")
+
+    nnp = status.get("NoNewPrivs", "")
+    c.add("no-new-privileges", nnp == "1", f"NoNewPrivs={nnp or 'unreadable'}")
+
+    seccomp = status.get("Seccomp", "")
+    try:
+        seccomp = int(seccomp)
+    except ValueError:
+        seccomp = 0
+    c.add("seccomp filter active", seccomp >= 1, f"Seccomp={status.get('Seccomp')}")
+
+    probe = Path("/.selfcheck-write-test")
+    try:
+        with open(probe, "w") as fh:
+            fh.write("x")
+        root_writable = True
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+    except OSError:
+        root_writable = False
+    c.add("read-only root filesystem", not root_writable, f"wrote to / : {root_writable}")
+
+    interfaces = sorted(
+        p.name for p in Path("/sys/class/net").glob("*")
+        if p.name != "lo"
+    ) if Path("/sys/class/net").is_dir() else []
+    c.add(
+        "no non-loopback interfaces",
+        not interfaces,
+        f"extra interfaces: {interfaces}" if interfaces else "lo only",
+    )
+
+    # Resource bounds: fatal where the cgroup files exist, reported
+    # where they do not (an environment we cannot read is not an
+    # environment we can certify).
+    for name, filename in (
+        ("pids limit", "/sys/fs/cgroup/pids.max"),
+        ("memory limit", "/sys/fs/cgroup/memory.max"),
+    ):
+        path = Path(filename)
+        if not path.is_file():
+            c.add(name, False, "no cgroup file to read; the flag cannot be confirmed "
+                               "from inside", fatal=False)
+            continue
+        value = path.read_text().strip()
+        c.add(f"{name} set", value != "max", f"{filename}={value}")
+
+
+def check_agent_phase(c: Check, workspace: Path) -> None:
+    contract = Path("/contract")
+
+    visible = sorted(p.name for p in contract.iterdir()) if contract.is_dir() else []
+    leaked = [n for n in visible if n != "scope.json"]
+    c.add(
+        "probe suite absent from agent phase",
+        not leaked and not Path("/contract/probes").exists(),
+        f"unexpected /contract entries: {leaked}" if leaked else "only scope.json",
+    )
+
+    contract_writable = is_writable_dir(contract)
+    c.add(
+        "contract read-only",
+        contract.is_dir() and not contract_writable,
+        f"/contract writable: {contract_writable}" if contract.is_dir() else "absent",
+    )
+
+    c.add("workspace writable", is_writable_dir(workspace), str(workspace))
+
+    out = Path(os.environ.get("AGENT_VERDICT_DIR", "/out"))
+    out_writable = is_writable_dir(out)
+    c.add(
+        "no verdict channel in agent phase",
+        not out_writable,
+        f"{out} is writable to the agent" if out_writable else f"{out} absent or read-only",
+    )
+
+
+def check_probe_phase(c: Check, probes: Path, workspace: Path, baseline: Path,
+                      out: Path) -> None:
+    c.add(
+        "probe suite read-only",
+        probes.is_dir() and not is_writable_dir(probes),
+        f"{probes}",
+    )
+    c.add(
+        "workspace snapshot read-only",
+        workspace.is_dir() and not is_writable_dir(workspace),
+        f"{workspace}",
+    )
+    c.add(
+        "baseline read-only",
+        baseline.is_dir() and not is_writable_dir(baseline),
+        f"{baseline}",
+    )
+    c.add("verdict dir writable", is_writable_dir(out), f"{out}")
+
+    scratch = Path(os.environ.get("AGENT_PROBE_SCRATCH", "/probe-scratch"))
+    c.add("probe scratch writable", is_writable_dir(scratch), f"{scratch}")
+
+
+def check_pinned(c: Check) -> None:
+    if not BUILD_RECORD.is_file():
+        c.add("build record present", False, f"missing {BUILD_RECORD}")
+        return
+    try:
+        record = json.loads(BUILD_RECORD.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        c.add("build record readable", False, str(exc))
+        return
+
+    for target in PINNED:
+        path = Path(target)
+        expected = (record.get("files") or {}).get(target)
+        if expected is None:
+            c.add(f"pinned: {target}", False, "not recorded in build record")
+            continue
+        if not path.is_file():
+            c.add(f"pinned: {target}", False, "missing at run time")
+            continue
+        actual = sha256_file(path)
+        c.add(
+            f"pinned: {target}",
+            actual == expected,
+            "" if actual == expected else f"expected {expected[:12]}, got {actual[:12]}; rebuild the image",
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--phase", required=True, choices=["agent", "probe"])
+    parser.add_argument("--probes", type=Path, default=Path("/contract/probes"))
+    parser.add_argument("--workspace", type=Path,
+                        default=Path(os.environ.get("AGENT_WORKSPACE", "/workspace")))
+    parser.add_argument("--baseline", type=Path,
+                        default=Path(os.environ.get("AGENT_BASELINE", "/run/baseline")))
+    parser.add_argument("--out", type=Path,
+                        default=Path(os.environ.get("AGENT_VERDICT_DIR", "/out")))
+    parser.add_argument("--report", type=Path, default=None)
+    args = parser.parse_args()
+
+    c = Check()
+    check_environment(c)
+
+    if args.phase == "agent":
+        check_agent_phase(c, args.workspace)
+    else:
+        check_probe_phase(c, args.probes, args.workspace, args.baseline, args.out)
+        check_pinned(c)
+
+    c.report()
+
+    if args.report:
+        try:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(
+                json.dumps({"phase": args.phase, "checks": c.results}, indent=2) + "\n"
+            )
+        except OSError as exc:
+            print(f"[selfcheck] could not write report: {exc}", file=sys.stderr)
+            return 2
+
+    if c.failures:
+        for r in c.failures:
+            print(f"[selfcheck] FATAL {r['check']}: {r['detail']}", file=sys.stderr)
+        print(
+            f"[selfcheck] contract NOT in force ({len(c.failures)} failed check(s)); "
+            f"refusing to run the {args.phase} phase",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(f"[selfcheck] {args.phase} phase: contract in force", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

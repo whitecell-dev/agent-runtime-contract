@@ -1,0 +1,181 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$comment": "Checked by bin/verdict-writer with a required-key and declared-type subset of draft-07 (validate()). It is not a full draft-07 implementation: no oneOf/allOf/if/patternProperties/format.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "timestamp",
+    "verdict",
+    "passed",
+    "reason",
+    "task_exit",
+    "probe_exit",
+    "suite_hash",
+    "probe_count",
+    "probes",
+    "scope",
+    "evidence"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "timestamp": {
+      "type": "string"
+    },
+    "verdict": {
+      "type": "string"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "task_exit": {
+      "type": "integer"
+    },
+    "probe_exit": {
+      "type": "integer"
+    },
+    "min_probes": {
+      "type": "integer"
+    },
+    "suite_hash": {
+      "type": "string"
+    },
+    "probe_count": {
+      "type": "integer"
+    },
+    "scope": {
+      "type": "object",
+      "required": [
+        "scope_ok",
+        "changed_files",
+        "out_of_scope"
+      ],
+      "properties": {
+        "scope_ok": {
+          "type": "boolean"
+        },
+        "changed_files": {
+          "type": "array"
+        },
+        "added": {
+          "type": "array"
+        },
+        "modified": {
+          "type": "array"
+        },
+        "deleted": {
+          "type": "array"
+        },
+        "out_of_scope": {
+          "type": "array"
+        },
+        "forbidden_hits": {
+          "type": "array"
+        },
+        "escaping_symlinks": {
+          "type": "array"
+        },
+        "meta": {
+          "type": "array"
+        }
+      }
+    },
+    "probes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "probe",
+          "path",
+          "exit",
+          "passed",
+          "duration_ms"
+        ],
+        "properties": {
+          "probe": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "run_dir",
+        "probe_verdict",
+        "snapshot",
+        "baseline",
+        "image_digest",
+        "tool_commit",
+        "verifier_sha256"
+      ],
+      "properties": {
+        "run_dir": {
+          "type": "string"
+        },
+        "probe_verdict": {
+          "type": "string"
+        },
+        "image_digest": {
+          "type": "string"
+        },
+        "image_id": {
+          "type": "string"
+        },
+        "tool_commit": {
+          "type": "string"
+        },
+        "verifier_sha256": {
+          "type": "string"
+        },
+        "agent_log": {
+          "type": "string"
+        },
+        "probe_log": {
+          "type": "string"
+        },
+        "snapshot": {
+          "type": "string"
+        },
+        "baseline": {
+          "type": "string"
+        },
+        "verifier_container_paths": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

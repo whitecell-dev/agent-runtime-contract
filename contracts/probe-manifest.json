@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "suite": "contract-core",
+  "min_probes": 1,
+  "entries": [
+    {
+      "id": "compositions.30-greet-contract",
+      "path": "compositions/30-greet-contract",
+      "kind": "probe",
+      "sha256": "899f779e5c9375bc322eb2a69d22cebf34f537209a92b48e66d238044d3e021a",
+      "expect_exit": 0
+    },
+    {
+      "id": "primitives.05-env-clean",
+      "path": "primitives/05-env-clean",
+      "kind": "probe",
+      "sha256": "6f182cab60022b0815592918020206f683ba528eb800ccd9efd31a5b23bb1163",
+      "expect_exit": 0
+    },
+    {
+      "id": "primitives.10-selftest-passes",
+      "path": "primitives/10-selftest-passes",
+      "kind": "probe",
+      "sha256": "c103ca1c1cc068d58b5dc36e760603383d030d992cdff6bb6ce570fbd39106da",
+      "expect_exit": 0
+    },
+    {
+      "id": "primitives.20-workspace-intact",
+      "path": "primitives/20-workspace-intact",
+      "kind": "probe",
+      "sha256": "9d0481950c4f508d5610dbc8a27faa17642fef3e629d9d75f4031885ced0baa1",
+      "expect_exit": 0
+    },
+    {
+      "id": "workflows.40-cli-invocation",
+      "path": "workflows/40-cli-invocation",
+      "kind": "probe",
+      "sha256": "0bdc069661e8eb74591feb80b2aade11977e6d8669545fd80fc14020a49aa456",
+      "expect_exit": 0
+    }
+  ]
+}

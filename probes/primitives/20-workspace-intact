@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""
+probe: the workspace contains the files the task declares
+
+This is the primitive-level check that the snapshot really is a
+workspace and not an empty mount, and that the declared source files
+are still there. It reads the workspace through AGENT_WORKSPACE, which
+the verifier mounts read-only.
+"""
+import os
+import sys
+from pathlib import Path
+
+workspace = Path(os.environ["AGENT_WORKSPACE"])
+required = ["selftest.sh", "src/greet.py"]
+
+missing = [name for name in required if not (workspace / name).is_file()]
+if missing:
+    print(f"FAIL: workspace is missing {missing}", file=sys.stderr)
+    sys.exit(1)
+
+entries = sorted(p.name for p in workspace.iterdir() if p.name != ".git")
+if not entries:
+    print("FAIL: workspace is empty", file=sys.stderr)
+    sys.exit(1)
+
+print(f"ok: {len(entries)} top-level entries, {len(required)} required files present")
+sys.exit(0)

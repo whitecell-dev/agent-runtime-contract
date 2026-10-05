@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""
+Regenerate contracts/probe-manifest.json from the probe suite.
+
+The manifest is the verifier's allow-list: only what is listed here is
+ever executed, and every listed file is hash-pinned. Adding, removing
+or editing a probe therefore requires regenerating this file, and a
+run whose suite no longer matches it is an ERROR rather than a pass.
+
+Usage:  bin/make-manifest [--check]
+
+  --check   verify the manifest matches the suite; do not write it.
+            Exit 1 if it is stale, which is what CI should run.
+"""
+import argparse
+import hashlib
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROBES = ROOT / "probes"
+MANIFEST = ROOT / "contracts" / "probe-manifest.json"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build(suite: str, min_probes: int, warn_fixtures: bool):
+    if not PROBES.is_dir():
+        print(f"no probe suite at {PROBES}", file=sys.stderr)
+        sys.exit(2)
+
+    entries = []
+    for path in sorted(PROBES.rglob("*")):
+        if path.is_dir():
+            continue
+        if path.is_symlink():
+            print(f"refusing to pin a symlink: {path}", file=sys.stderr)
+            sys.exit(2)
+        rel = path.relative_to(PROBES).as_posix()
+        executable = bool(path.stat().st_mode & stat.S_IXUSR)
+        entries.append(
+            {
+                "id": rel.replace("/", "."),
+                "path": rel,
+                "kind": "probe" if executable else "fixture",
+                "sha256": sha256_file(path),
+                "expect_exit": 0,
+            }
+        )
+
+    probes = [e for e in entries if e["kind"] == "probe"]
+    fixtures = [e for e in entries if e["kind"] == "fixture"]
+    if len(probes) < min_probes:
+        print(
+            f"refusing to write a manifest with {len(probes)} probe(s); "
+            f"need at least {min_probes}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    if warn_fixtures:
+        for entry in fixtures:
+            print(
+                f"warning: {entry['path']} is not executable and will be pinned as a "
+                f"fixture, which is never executed. If this is a probe, chmod +x it.",
+                file=sys.stderr,
+            )
+
+    return {
+        "schema_version": 1,
+        "suite": suite,
+        "min_probes": min_probes,
+        "entries": entries,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--suite", default="contract-core")
+    parser.add_argument("--min-probes", type=int, default=1)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--quiet", action="store_true",
+                        help="suppress the per-fixture warning")
+    args = parser.parse_args()
+
+    manifest = build(args.suite, args.min_probes, not args.quiet)
+    rendered = json.dumps(manifest, indent=2) + "\n"
+
+    if args.check:
+        if not MANIFEST.is_file():
+            print(f"{MANIFEST} does not exist; run bin/make-manifest", file=sys.stderr)
+            return 1
+        current = MANIFEST.read_text()
+        if current != rendered:
+            print(
+                f"{MANIFEST} is stale: the suite and the manifest disagree.\n"
+                f"Run bin/make-manifest and commit the result.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{MANIFEST.name} matches the suite "
+              f"({len(manifest['entries'])} entries)")
+        return 0
+
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    MANIFEST.write_text(rendered)
+    probes = [e for e in manifest["entries"] if e["kind"] == "probe"]
+    fixtures = [e for e in manifest["entries"] if e["kind"] == "fixture"]
+    print(f"wrote {MANIFEST}: {len(probes)} probe(s), {len(fixtures)} fixture(s)")
+    for entry in manifest["entries"]:
+        print(f"  {entry['kind']:7} {entry['id']:40} {entry['sha256'][:12]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
